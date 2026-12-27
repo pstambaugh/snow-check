@@ -14,6 +14,7 @@ Options:    --out FILE.html   --no-open
 Needs Python 3.9 or newer. Nothing else to install.
 """
 import argparse
+import functools
 import html
 import json
 import math
@@ -53,6 +54,10 @@ SWE_WATCH, SWE_STRONG = 0.5, 1.0        # inches of water gained in 24 h
 SWE_72H = 2.0                           # inches of water gained in 72 h
 SNOW_WATCH, SNOW_STRONG = 6, 12         # inches of new snow in 24 h
 WIND_MPH = 15                           # sustained wind that can move snow
+GUST_MPH = 40                           # gusts strong enough to flag alone
+PAST_WIND_HOURS = 48                    # how far back to check measured wind
+WIND_STATION_DROP_FT = 1500             # skip wind stations further than this below a spot
+FACET_DAYS = 7                          # days of weak-layer weather before flagging
 WARM_RISE_F = 15                        # 24 h rise that ends above freezing
 RAIN_IN = 0.2                           # inches of rain on snow
 MAX_STATION_MILES = 25
@@ -119,6 +124,20 @@ def compass(deg):
     return ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][round(deg / 45) % 8]
 
 
+def wind_summary(winds):
+    """winds: list of (mph, degrees it blows from). Averages the strong hours."""
+    strong = [w for w in winds if w[0] >= WIND_MPH]
+    use = strong or winds
+    x = sum(s * math.sin(math.radians(w)) for s, w in use)
+    y = sum(s * math.cos(math.radians(w)) for s, w in use)
+    frm = math.degrees(math.atan2(x, y)) % 360
+    total = sum(s for s, _ in use)
+    steady = total > 0 and math.hypot(x, y) / total >= 0.6
+    return {"from": compass(frm) if steady else "shifting", "windy_hours": len(strong),
+            "lee": " / ".join(compass(frm + 180 + o) for o in (-45, 0, 45)) if steady
+            else "several different"}
+
+
 def in_ring(x, y, ring):
     hit, j = False, len(ring) - 1
     for i in range(len(ring)):
@@ -167,6 +186,29 @@ def load_snotel(triplets, now):
             series[el["stationElement"]["elementCode"]] = sorted(pts)
         result[st["stationTriplet"]] = series
     return result
+
+
+def load_weak_layer_days(triplets, now):
+    """Days in the last 30 cold and shallow enough to grow weak, sugary snow.
+
+    Rule of thumb: average temperature gradient through the snow of 10 C per meter or
+    more, assuming the ground is at 0 C and the snow surface matches the air."""
+    q = urllib.parse.urlencode({
+        "stationTriplets": ",".join(triplets), "elements": "SNWD,TAVG", "duration": "DAILY",
+        "beginDate": (now - timedelta(days=30)).astimezone(PST).strftime("%Y-%m-%d"),
+        "endDate": now.astimezone(PST).strftime("%Y-%m-%d")})
+    out = {}
+    for st in get_json(f"{AWDB}/data?{q}"):
+        el = {x["stationElement"]["elementCode"]:
+              {v["date"][:10]: v["value"] for v in x.get("values", []) if v.get("value") is not None}
+              for x in st.get("data", [])}
+        depth, temp = el.get("SNWD", {}), el.get("TAVG", {})
+        days = depth.keys() & temp.keys()
+        if len(days) >= 20:
+            out[st["stationTriplet"]] = sum(
+                1 for d in days if depth[d] >= 8
+                and (32 - temp[d]) * 5 / 9 / (depth[d] * 0.0254) >= 10)
+    return out
 
 
 def around(pts, t, hours=2):
@@ -240,7 +282,73 @@ def parse_period(s):
 
 def load_weather(lat, lon):
     pt = get_json(f"{NWS}/points/{round(lat, 4)},{round(lon, 4)}")
-    return get_json(pt["properties"]["forecastGridData"])["properties"]
+    return get_json(pt["properties"]["forecastGridData"])["properties"], pt["properties"]
+
+
+@functools.lru_cache(maxsize=None)
+def load_observations(station_id, start):
+    q = urllib.parse.urlencode({"start": start, "limit": 500})
+    return get_json(f"{NWS}/stations/{station_id}/observations?{q}")
+
+
+def hourly_wind(obs, now):
+    """Average readings into hours: list of (mph, degrees), plus the top gust."""
+    def mph(q):
+        if not q or q.get("value") is None or q.get("qualityControl") in ("X", "Q"):
+            return None
+        return q["value"] * (2.237 if "m_s-1" in q.get("unitCode", "") else 1 / 1.609)
+    bins, gusts = {}, []
+    for f in obs.get("features", []):
+        p = f["properties"]
+        age = (now - datetime.fromisoformat(p["timestamp"].replace("Z", "+00:00"))).total_seconds() / 3600
+        if not 0 <= age < PAST_WIND_HOURS:
+            continue
+        speed, gust = mph(p.get("windSpeed")), mph(p.get("windGust"))
+        deg = (p.get("windDirection") or {}).get("value")
+        if speed is not None and (deg is not None or speed < 1):
+            bins.setdefault(int(age), []).append((speed, deg or 0))
+        if gust is not None:
+            gusts.append(gust)
+    hours = []
+    for vals in bins.values():
+        x = sum(v * math.sin(math.radians(d)) for v, d in vals)
+        y = sum(v * math.cos(math.radians(d)) for v, d in vals)
+        hours.append((sum(v for v, _ in vals) / len(vals), math.degrees(math.atan2(x, y)) % 360))
+    return hours, max(gusts) if gusts else None
+
+
+def load_past_wind(spot, stations_url, now):
+    """Up to two nearby stations that are not far below the spot."""
+    found = []
+    for f in get_json(stations_url).get("features", []):
+        p, (lon, lat) = f["properties"], f["geometry"]["coordinates"][:2]
+        elev = (p.get("elevation") or {}).get("value")
+        dist = miles(spot[2], spot[3], lat, lon)
+        if elev is not None and dist <= MAX_STATION_MILES \
+                and elev * 3.281 >= spot[4] - WIND_STATION_DROP_FT:
+            found.append((dist, p["stationIdentifier"], p.get("name") or "", elev * 3.281))
+    start = (now - timedelta(hours=PAST_WIND_HOURS)).strftime("%Y-%m-%dT%H:00:00Z")
+    out, failed = [], None
+    for dist, sid, name, elev in sorted(found)[:5]:
+        try:
+            hours, gust = hourly_wind(load_observations(sid, start), now)
+        except Exception as ex:
+            failed = ex
+            continue
+        if len(hours) >= 6:
+            out.append({"name": f"{name} ({sid})", "dist": dist, "elev": elev, "hours": len(hours),
+                        "max": max(s for s, _ in hours), "gust": gust, **wind_summary(hours)})
+        if len(out) == 2:
+            break
+    if not out and failed:
+        raise RuntimeError(failed)
+    return out
+
+
+def load_alerts(lat, lon):
+    data = get_json(f"{NWS}/alerts/active?point={round(lat, 4)},{round(lon, 4)}")
+    return [(p.get("event") or "Alert", p.get("headline") or "")
+            for p in (f["properties"] for f in data.get("features", []))]
 
 
 def analyze_weather(p, now):
@@ -282,17 +390,13 @@ def analyze_weather(p, now):
             "water": conv(total("quantitativePrecipitation", a, b), lambda x: x / 25.4, 2),
             "tmax": conv(max(temps), f_) if len(temps) >= 20 else None,
             "tmin": conv(min(temps), f_) if len(temps) >= 20 else None,
-            "wind": None, "from": None, "lee": None, "windy_hours": None,
+            "gust": None, "wind": None, "from": None, "lee": None, "windy_hours": None,
             "snowlevel": round(max(levels), -2) if len(levels) >= 20 else None}
         if len(winds) >= 20:
-            strong = [w for w in winds if w[0] >= WIND_MPH]
-            use = strong or winds
-            x = sum(s * math.sin(math.radians(w)) for s, w in use)
-            y = sum(s * math.cos(math.radians(w)) for s, w in use)
-            frm = math.degrees(math.atan2(x, y)) % 360
-            day.update(wind=round(max(s for s, _ in winds)), windy_hours=len(strong),
-                       **{"from": compass(frm)},
-                       lee=" / ".join(compass(frm + 180 + o) for o in (-45, 0, 45)))
+            day.update(wind=round(max(s for s, _ in winds)), **wind_summary(winds))
+        gusts = [x / 1.609 for x in (at("windGust", t) for t in steps) if x is not None]
+        if len(gusts) >= 20:
+            day["gust"] = round(max(gusts))
         r[d] = day
     elev = (p.get("elevation") or {}).get("value")
     r["elev"] = conv(elev, lambda m: m * 3.281)
@@ -324,10 +428,17 @@ def official(layer, lat, lon, now):
 
 
 # ---------------------------------------------------------------- WARNING SIGNS
-def find_flags(spot, stations, wx, wx_err, snotel_err):
+def find_flags(spot, stations, wx, wx_err, snotel_err, past=None, past_err=None,
+               alerts=None, alerts_err=None):
     """Returns (flags, unknowns). Flags are (is_strong, text)."""
     low, high = spot[4], spot[5]
     flags, unknown = [], []
+
+    for event, headline in alerts or []:
+        serious = "Avalanche" in event or event.endswith("Warning")
+        flags.append((serious, f"National Weather Service: {headline or event}"))
+    if alerts is None:
+        unknown.append(alerts_err or "Weather Service alerts were not checked.")
 
     if not stations:
         unknown.append(snotel_err or
@@ -361,16 +472,38 @@ def find_flags(spot, stations, wx, wx_err, snotel_err):
             flags.append((True, f"{name}: rapid warming, high of {r['max24']:.0f} F after "
                                 f"{r['prevmax']:.0f} F the day before."))
 
+        facets = r.get("facet_days")
+        if facets is None:
+            unknown.append(f"{name}: weak-layer weather in the last 30 days could not be checked.")
+        elif facets >= FACET_DAYS:
+            flags.append((False, f"{name}: {facets} of the last 30 days were cold with shallow snow. "
+                                 "Weak, sugary layers may be buried. Check observations."))
+
+    recent = [r["depth24"] for _, r in stations if r["depth24"] is not None]
+    recent_snow = max(recent) if recent else None
+    gains = [r["swe72"] for _, r in stations if r["swe72"] is not None]
+    if not past:
+        unknown.append(past_err or f"No wind station within {MAX_STATION_MILES} miles at a useful "
+                                   "elevation, so recent wind loading is unknown.")
+    for p in past or []:
+        if p["windy_hours"] >= 3:
+            loose = (recent_snow or 0) >= 2 or max(gains, default=0) >= 0.3
+            note = "" if loose else (" if there was loose snow to move" if gains and recent
+                                     else " (amount of loose snow unknown)")
+            flags.append((loose and p["max"] >= 25,
+                          f"Last {PAST_WIND_HOURS} h at {p['name']}: {p['windy_hours']} hours of strong "
+                          f"{p['from']} wind, up to {p['max']:.0f} mph. Likely loaded {p['lee']} slopes{note}."))
+        if p["hours"] < PAST_WIND_HOURS * 0.75:
+            unknown.append(f"{p['name']}: only {p['hours']} of the last {PAST_WIND_HOURS} hours of wind were reported.")
+
     if wx is None:
         unknown.append(wx_err or "Weather forecast is not available.")
         return flags, unknown
 
-    recent = [r["depth24"] for _, r in stations if r["depth24"] is not None]
-    recent_snow = max(recent) if recent else None
     for d, label in ((1, "Next 24 h"), (2, "24-48 h"), (3, "48-72 h")):
         w = wx[d]
         missing = [n for k, n in (("snow", "snowfall"), ("water", "precipitation"),
-                                  ("wind", "wind"), ("tmax", "temperature"),
+                                  ("wind", "wind"), ("gust", "gusts"), ("tmax", "temperature"),
                                   ("snowlevel", "snow level")) if w[k] is None]
         if missing:
             unknown.append(f"{label}: forecast is missing {', '.join(missing)}.")
@@ -382,13 +515,15 @@ def find_flags(spot, stations, wx, wx_err, snotel_err):
                 and w["snowlevel"] > low:
             reach = "to the top" if w["snowlevel"] >= high else f"up to about {w['snowlevel']:.0f} ft"
             flags.append((True, f"{label}: rain possible {reach}."))
-        if w["windy_hours"] is not None and w["windy_hours"] >= 3:
+        gusty = w["gust"] is not None and w["gust"] >= GUST_MPH
+        if w["wind"] is not None and (w["windy_hours"] >= 3 or gusty):
             snow_known = w["snow"] is not None and recent_snow is not None
             has_snow = (w["snow"] or 0) >= 2 or (recent_snow or 0) >= 2
             note = "" if has_snow else (" if there is loose snow to move"
                                         if snow_known else " (amount of loose snow unknown)")
-            flags.append((has_snow and w["wind"] >= 25,
-                          f"{label}: {w['from']} wind to {w['wind']:.0f} mph. Likely loading "
+            flags.append((has_snow and (w["wind"] >= 25 or gusty),
+                          f"{label}: {w['from']} wind to {w['wind']:.0f} mph"
+                          f"{'' if w['gust'] is None else ', gusts to ' + str(w['gust'])}. Likely loading "
                           f"{w['lee']} slopes{note}."))
         if w["tmax"] is not None and w["tmin"] is not None:
             if w["tmin"] > 32:
@@ -428,7 +563,7 @@ def show(v, unit="", nd=1, sign=False):
     return f"{v:{'+' if sign else ''}.{nd}f}{unit}"
 
 
-def card(spot, near, wx, off, off_err, flags, unknown):
+def card(spot, near, wx, off, off_err, flags, unknown, past=None, slug=""):
     e = html.escape
     strong = sum(1 for s, _ in flags if s)
     if strong:
@@ -458,7 +593,7 @@ def card(spot, near, wx, off, off_err, flags, unknown):
         else:
             o = f"<b>No official danger rating here.</b> {e(off['center'] or '')}.{a}"
 
-    out = [f'<article class="card"><h3>{e(spot[1])}</h3><div class="mut">{spot[4]:,}-{spot[5]:,} ft</div>',
+    out = [f'<article class="card" id="{slug}"><h3>{e(spot[1])}</h3><div class="mut">{spot[4]:,}-{spot[5]:,} ft</div>',
            tag, f'<div class="off">{o}</div>']
     if flags:
         out.append("<h4>Warning signs</h4><ul>" + "".join(
@@ -466,6 +601,9 @@ def card(spot, near, wx, off, off_err, flags, unknown):
             for s, t in sorted(flags, key=lambda x: not x[0])) + "</ul>")
     if unknown:
         out.append("<h4>Unknown</h4><ul>" + "".join(f"<li>{e(t)}</li>" for t in unknown) + "</ul>")
+    out.append(f'<p><a href="https://caltopo.com/map.html#ll={spot[2]},{spot[3]}&amp;z=14&amp;b=mbt&amp;a=sma">'
+               'Slope map (CalTopo)</a> | <a href="https://forecast.weather.gov/MapClick.php?'
+               f'lat={spot[2]}&amp;lon={spot[3]}">Weather Service forecast</a></p>')
     out.append("<details><summary>Numbers</summary>")
     if near:
         out.append('<div class="scroll"><table><tr><th>Station</th><th>SWE</th><th>Depth</th>'
@@ -478,12 +616,22 @@ def card(spot, near, wx, off, off_err, flags, unknown):
                 f"<td>{show(r['swe24'], sign=True)} / {show(r['swe48'], sign=True)} / "
                 f"{show(r['swe72'], sign=True)} in</td><td>{show(r['temp'], ' F', 0)}</td></tr>")
         out.append("</table></div>")
+    if past:
+        out.append(f'<div class="scroll"><table><tr><th>Measured wind, last {PAST_WIND_HOURS} h</th><th>From</th>'
+                   f'<th>Top hour</th><th>Top gust</th><th>Hours over {WIND_MPH} mph</th></tr>')
+        for p in past:
+            out.append(f"<tr><td>{e(p['name'])}<br><span class=mut>{p['elev']:,.0f} ft, {p['dist']:.0f} mi</span></td>"
+                       f"<td>{p['from']}</td><td>{p['max']:.0f} mph</td><td>{show(p['gust'], ' mph', 0)}</td>"
+                       f"<td>{p['windy_hours']} of {p['hours']} reported</td></tr>")
+        out.append("</table></div><p class=mut>Stations can be sheltered. Low numbers do not mean ridges were calm.</p>")
     if wx:
         out.append('<div class="scroll"><table><tr><th>Forecast</th><th>Snow</th><th>Water</th><th>Low / high</th>'
                    '<th>Wind</th><th>Highest snow level</th></tr>')
         for d, label in ((1, "0-24 h"), (2, "24-48 h"), (3, "48-72 h")):
             w = wx[d]
             wind = "unknown" if w["wind"] is None else f"{w['from']} to {w['wind']:.0f} mph"
+            if w["gust"] is not None:
+                wind += f", gusts {w['gust']}"
             out.append(f"<tr><td>{label}</td><td>{show(w['snow'], ' in')}</td><td>{show(w['water'], ' in', 2)}</td>"
                        f"<td>{show(w['tmin'], '', 0)} / {show(w['tmax'], ' F', 0)}</td><td>{wind}</td>"
                        f"<td>{show(w['snowlevel'], ' ft', 0)}</td></tr>")
@@ -510,7 +658,7 @@ tick();setInterval(tick,60000);document.addEventListener('visibilitychange',tick
 """
 
 
-def page(cards, now, demo):
+def page(cards, now, demo, overview=()):
     e = html.escape
     body = []
     for area in dict.fromkeys(a for a, _ in cards):
@@ -518,17 +666,25 @@ def page(cards, now, demo):
     sports = "".join(f'<div class="card"><h3>{e(k)}</h3><p>{e(v)}</p></div>' for k, v in SPORTS.items())
     links = " | ".join(f'<a href="{e(u, quote=True)}">{e(n)}</a>' for n, u in OBS_LINKS)
     banner = '<div class="demo">DEMO: MADE-UP DATA. DO NOT USE FOR ANY DECISION.</div>' if demo else ""
+    rows = "".join(f'<tr><td><a href="#{i}">{e(n)}</a></td><td>{e(o)}</td><td>{st}</td><td>{ck}</td>'
+                   f"<td>{unk}</td></tr>" for i, n, o, st, ck, unk in overview)
+    summary = ('<h2>At a glance</h2><div class="card scroll"><table><tr><th>Place</th><th>Official danger</th>'
+               "<th>Strong signs</th><th>To check</th><th>Unknown</th></tr>" + rows + "</table>"
+               "<p class=mut>Do not use these counts to rank places by safety. A place with less data can "
+               "show fewer signs and still be more dangerous.</p></div>")
     return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Snow Check</title><style>{CSS}</style></head>
 <body><main>{banner}<h1>Snow Check</h1><p class="mut">Made {pacific(now).strftime('%a %b %d %Y, %I:%M %p')} Pacific.
 Each copy is a snapshot. Check its age and get a fresh one before you go.</p>
 <p id="age" class="mut" data-made="{now.isoformat(timespec='seconds')}"></p>
 <div class="warn"><b>This is not an avalanche forecast.</b> It flags warning signs in public data. It cannot see weak
-layers or your slope. No flags does not mean safe.</div><p>{links}</p>{''.join(body)}
+layers or your slope. No flags does not mean safe.</div><p>{links}</p>{summary}{''.join(body)}
 <h2>By sport</h2><p>The warning signs above apply to every sport.</p><div class="grid">{sports}</div>
 <h2>How flags work</h2><p class="mut">24 h: {SWE_WATCH}+ in water or {SNOW_WATCH}+ in snow is a sign to check;
 {SWE_STRONG}+ in water or {SNOW_STRONG}+ in snow is strong. Also flagged: {SWE_72H}+ in water in 72 h, wind of
-{WIND_MPH}+ mph for 3 or more hours, rain on snow, rapid warming, and no overnight refreeze. These are rules of thumb.
+{WIND_MPH}+ mph for 3 or more hours, gusts of {GUST_MPH}+ mph,
+measured wind in the last {PAST_WIND_HOURS} h, rain on snow, rapid warming, no overnight refreeze, Weather Service alerts,
+and {FACET_DAYS}+ cold days with shallow snow in the last 30. These are rules of thumb.
 Avalanches also happen below them. Sources: USDA NRCS SNOTEL (provisional), National Weather Service, Avalanche.org.</p>
 </main><script>{AGE_JS}</script></body></html>"""
 
@@ -564,7 +720,7 @@ def demo_sources(now):
             "quantitativePrecipitation": series([8, 8, 6, 5] + [1] * 9),
             "temperature": series([-6, -5, -7, -6, -5, -2, -4, -3, 1, 4, 3, 2, 2]),
             "windSpeed": series([40, 48, 45, 30] + [10] * 9),
-            "windDirection": series([230] * 13),
+            "windDirection": series([230] * 13), "windGust": series([70, 80, 75, 50] + [20] * 9),
             "snowLevel": series([1200] * 8 + [2300] * 5)}
     box = lambda a, b, c, d: {"type": "Polygon", "coordinates": [[[a, c], [b, c], [b, d], [a, d], [a, c]]]}
     layer = {"features": [
@@ -585,13 +741,17 @@ def main():
     ap.add_argument("--no-open", action="store_true")
     args = ap.parse_args()
     now = datetime.now(timezone.utc)
-    stations, snotel, layer = [], {}, None
+    stations, snotel, layer, facets = [], {}, None, {}
     snotel_err = layer_err = None
     weather = {}
 
     if args.demo:
         stations, snotel, grid, layer = demo_sources(now)
-        weather = {s[1]: (analyze_weather(grid, now), None) for s in SPOTS}
+        past = [{"name": "Demo ridge (DEMO1)", "dist": 6, "elev": 7000, "hours": 47, "max": 31, "gust": 48,
+                 **wind_summary([(28, 225)] * 9 + [(6, 200)] * 38)}]
+        weather = {s[1]: {"wx": analyze_weather(grid, now), "past": past,
+                          "alerts": [("Winter Storm Warning", "Demo Winter Storm Warning")]} for s in SPOTS}
+        facets = {"1000:OR:SNTL": 3, "483:OR:SNTL": 11}
     else:
         print("Finding SNOTEL stations...")
         try:
@@ -613,6 +773,10 @@ def main():
                 snotel = load_snotel(ids, now)
             except Exception as ex:
                 snotel_err = f"SNOTEL could not be loaded ({ex})."
+            try:
+                facets = load_weak_layer_days(ids, now)
+            except Exception as ex:
+                print("Problem: 30-day history:", ex, file=sys.stderr)
         print("Loading official avalanche forecasts...")
         try:
             layer = get_json(AVY)
@@ -620,26 +784,46 @@ def main():
             layer_err = str(ex)
 
         def wx_job(s):
+            out, info = {}, None
             try:
-                return s[1], (analyze_weather(load_weather(s[2], s[3]), now), None)
+                grid, info = load_weather(s[2], s[3])
+                out["wx"] = analyze_weather(grid, now)
             except Exception as ex:
-                return s[1], (None, f"Weather forecast could not be loaded ({ex}).")
+                out["wx_err"] = f"Weather forecast could not be loaded ({ex})."
+            try:
+                if info is None:
+                    raise RuntimeError("no weather grid")
+                out["past"] = load_past_wind(s, info["observationStations"], now)
+            except Exception as ex:
+                out["past_err"] = f"Recent measured wind could not be loaded ({ex})."
+            try:
+                out["alerts"] = load_alerts(s[2], s[3])
+            except Exception as ex:
+                out["alerts_err"] = f"Weather Service alerts could not be loaded ({ex})."
+            return s[1], out
         print("Loading weather forecasts...")
         with ThreadPoolExecutor(4) as pool:
             weather = dict(pool.map(wx_job, SPOTS))
 
-    cards = []
-    for s in SPOTS:
+    cards, overview = [], []
+    for i, s in enumerate(SPOTS):
         rows = [(st, d, analyze_station(snotel.get(st["stationTriplet"], {}), now)) for d, st in near[s[1]]]
-        wx, wx_err = weather[s[1]]
-        flags, unknown = find_flags(s, [(st["name"], r) for st, _, r in rows], wx, wx_err, snotel_err)
+        for st, _, r in rows:
+            r["facet_days"] = facets.get(st["stationTriplet"])
+        w = weather[s[1]]
+        flags, unknown = find_flags(s, [(st["name"], r) for st, _, r in rows], w.get("wx"), w.get("wx_err"),
+                                    snotel_err, w.get("past"), w.get("past_err"), w.get("alerts"), w.get("alerts_err"))
         off = official(layer, s[2], s[3], now) if layer else None
-        cards.append((s[0], card(s, rows, wx, off, layer_err, flags, unknown)))
+        cards.append((s[0], card(s, rows, w.get("wx"), off, layer_err, flags, unknown, w.get("past"), f"p{i}")))
+        rating = ("could not load" if layer_err else "none" if not off or off["status"] == "none"
+                  else "expired" if off["status"] == "expired" else f"{str(off['danger']).title()} ({off['level']})")
+        strong = sum(1 for x, _ in flags if x)
+        overview.append((f"p{i}", s[1], rating, strong, len(flags) - strong, len(unknown)))
 
     out = Path(args.out).resolve()
-    out.write_text(page(cards, now, args.demo), encoding="utf-8")
+    out.write_text(page(cards, now, args.demo, overview), encoding="utf-8")
     print(f"Done: {out}")
-    for problem in (snotel_err, layer_err, *{w[1] for w in weather.values()}):
+    for problem in (snotel_err, layer_err, *{w.get(k) for w in weather.values() for k in ("wx_err", "past_err", "alerts_err")}):
         if problem:
             print("Problem:", problem, file=sys.stderr)
             if "CERTIFICATE" in problem:
